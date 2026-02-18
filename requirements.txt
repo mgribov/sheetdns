@@ -1,0 +1,10 @@
+# Core
+dnslib>=0.9.24
+PyYAML>=6.0
+
+# Backend: Google Sheets (required when backend.type = sheets)
+google-api-python-client>=2.100.0
+google-auth>=2.23.0
+
+# Backend: PostgreSQL (required when backend.type = postgres)
+psycopg2-binary>=2.9.0
