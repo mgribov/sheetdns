@@ -52,3 +52,12 @@ backend:
 logging:
   level: "INFO"
   format: "%(asctime)s [%(levelname)s] %(name)s: %(message)s"
+
+# ── Zone transfer (AXFR / IXFR) ────────────────────────────────────────────
+# List IPs or CIDR ranges of secondary nameservers allowed to pull zones.
+# Omit or leave empty to disable zone transfers entirely (default).
+#
+# axfr:
+#   allow:
+#     - 192.168.1.100       # specific secondary nameserver
+#     - 10.0.0.0/8          # entire subnet

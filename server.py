@@ -22,6 +22,7 @@ Architecture
 * A TCP listener with per-connection threads handles TCP fallback.
 """
 
+import ipaddress
 import logging
 import os
 import signal
@@ -50,6 +51,10 @@ from dnslib import (
 )
 
 logger = logging.getLogger("dns")
+
+# IXFR (251) and AXFR (252) query type constants.
+_QTYPE_IXFR = 251
+_QTYPE_AXFR = 252
 
 
 # ---------------------------------------------------------------------------
@@ -234,6 +239,27 @@ class ZoneCache:
                     return list(self._records.get((zone, "NS"), []))
         return []
 
+    def get_zone_all_records(self, zone_name: str) -> "list[dict] | None":
+        """
+        Return every record for *zone_name* in AXFR order:
+        opening SOA, all other RRs, closing SOA (RFC 5936).
+
+        Returns ``None`` if the zone is not hosted here.
+        """
+        zone = zone_name.lower().rstrip(".")
+        with self._lock:
+            if zone not in self._zones:
+                return None
+            soa = list(self._records.get((zone, "SOA"), []))
+            others: list[dict] = []
+            for (fqdn, rtype), recs in self._records.items():
+                if rtype == "SOA":
+                    continue
+                for rec in recs:
+                    if rec.get("zone", "") == zone:
+                        others.append(rec)
+            return soa + others + soa
+
     # -- helpers ----------------------------------------------------------
 
     def _is_authoritative(self, name: str) -> bool:
@@ -414,6 +440,23 @@ class DNSResolver:
 # Network I/O
 # ---------------------------------------------------------------------------
 
+def _is_transfer_allowed(client_ip: str, allow_list: list) -> bool:
+    """Return True if *client_ip* matches any IP or CIDR entry in *allow_list*."""
+    if not allow_list:
+        return False
+    try:
+        addr = ipaddress.ip_address(client_ip)
+    except ValueError:
+        return False
+    for entry in allow_list:
+        try:
+            if addr in ipaddress.ip_network(str(entry), strict=False):
+                return True
+        except ValueError:
+            continue
+    return False
+
+
 class UDPWorker(threading.Thread):
     """
     Worker thread that loops on recvfrom for a shared UDP socket.
@@ -449,12 +492,16 @@ class TCPConnection(threading.Thread):
         addr: tuple,
         resolver: DNSResolver,
         timeout: float,
+        zone_cache: "ZoneCache | None" = None,
+        axfr_allow: "list | None" = None,
     ):
         super().__init__(daemon=True)
         self.conn = conn
         self.addr = addr
         self.resolver = resolver
         self.timeout = timeout
+        self.zone_cache = zone_cache
+        self.axfr_allow = axfr_allow or []
 
     def run(self):
         try:
@@ -471,11 +518,8 @@ class TCPConnection(threading.Thread):
                 if not data:
                     break
 
-                response = self.resolver.resolve(data)
-                if response:
-                    self.conn.sendall(
-                        struct.pack("!H", len(response)) + response,
-                    )
+                for packed in self._dispatch(data):
+                    self.conn.sendall(struct.pack("!H", len(packed)) + packed)
         except (socket.timeout, ConnectionError, OSError):
             pass
         except Exception:
@@ -483,7 +527,150 @@ class TCPConnection(threading.Thread):
         finally:
             self.conn.close()
 
-    def _recv_exact(self, n: int) -> bytes | None:
+    def _dispatch(self, data: bytes) -> list:
+        """Route a raw DNS query to the normal resolver or zone transfer handler."""
+        try:
+            request = DNSRecord.parse(data)
+        except Exception:
+            logger.debug("Unparseable DNS packet from %s", self.addr)
+            return []
+
+        qtype_int = request.q.qtype
+        if qtype_int in (_QTYPE_IXFR, _QTYPE_AXFR):
+            return self._handle_zone_transfer(request, qtype_int)
+
+        response = self.resolver.resolve(data)
+        return [response] if response else []
+
+    def _handle_zone_transfer(self, request: DNSRecord, qtype_int: int) -> list:
+        """Handle an AXFR or IXFR request; return a list of packed DNS messages."""
+        client_ip = self.addr[0]
+        qname = str(request.q.qname).lower().rstrip(".")
+        xfer_type = "IXFR" if qtype_int == _QTYPE_IXFR else "AXFR"
+
+        if not _is_transfer_allowed(client_ip, self.axfr_allow):
+            logger.warning(
+                "%s REFUSED: %s requested %r (not in allow list)",
+                xfer_type, client_ip, qname,
+            )
+            reply = request.reply()
+            reply.header.rcode = RCODE.REFUSED
+            return [reply.pack()]
+
+        if self.zone_cache is None:
+            reply = request.reply()
+            reply.header.rcode = RCODE.REFUSED
+            return [reply.pack()]
+
+        all_records = self.zone_cache.get_zone_all_records(qname)
+        if all_records is None:
+            logger.warning(
+                "%s REFUSED: zone %r not hosted here (client %s)",
+                xfer_type, qname, client_ip,
+            )
+            reply = request.reply()
+            reply.header.rcode = RCODE.REFUSED
+            return [reply.pack()]
+
+        if not all_records:
+            reply = request.reply()
+            reply.header.rcode = RCODE.SERVFAIL
+            return [reply.pack()]
+
+        # IXFR optimisation: if the secondary is already current, send a
+        # single SOA (RFC 1995 §4).
+        if qtype_int == _QTYPE_IXFR:
+            client_serial = self._parse_ixfr_serial(request)
+            our_serial = self._parse_soa_serial(all_records[0])
+            if (client_serial is not None
+                    and our_serial is not None
+                    and client_serial == our_serial):
+                logger.info(
+                    "IXFR: %s already up to date for %r (serial %d)",
+                    client_ip, qname, our_serial,
+                )
+                reply = request.reply()
+                reply.header.aa = 1
+                rr = build_rr(_ensure_dot(all_records[0]["name"]), all_records[0])
+                if rr:
+                    reply.add_answer(rr)
+                return [reply.pack()]
+
+        logger.info(
+            "%s of %r to %s (%d records across %d message(s))",
+            xfer_type, qname, client_ip,
+            len(all_records), self._estimate_message_count(all_records),
+        )
+        return self._build_axfr_messages(request, all_records, qname)
+
+    @staticmethod
+    def _parse_ixfr_serial(request: DNSRecord) -> "int | None":
+        """Extract the SOA serial that the secondary already holds."""
+        for rr in request.auth:
+            if rr.rtype == QTYPE.SOA:
+                try:
+                    return rr.rdata.times[0]  # (serial, refresh, retry, expire, min)
+                except (AttributeError, IndexError):
+                    pass
+        return None
+
+    @staticmethod
+    def _parse_soa_serial(soa_rec: dict) -> "int | None":
+        """Parse the serial field from a SOA record dict value string."""
+        try:
+            return int(soa_rec["value"].split()[2])
+        except (IndexError, ValueError, KeyError):
+            return None
+
+    @staticmethod
+    def _estimate_message_count(records: list) -> int:
+        """Rough estimate of message count for logging (assumes ~200 bytes/RR)."""
+        return max(1, len(records) * 200 // 60_000 + 1)
+
+    def _build_axfr_messages(
+        self, request: DNSRecord, all_records: list, zone_name: str,
+    ) -> list:
+        """
+        Serialise zone records into one or more TCP DNS messages (≤ 60 KB each).
+
+        Uses each record's own name as the RR owner, including wildcards
+        (e.g. ``*.example.com``), so the secondary receives the literal zone
+        data rather than a synthesised query response.
+        """
+        MAX_MSG_SIZE = 60_000
+
+        rrs = []
+        for rec in all_records:
+            rr = build_rr(_ensure_dot(rec["name"]), rec)
+            if rr is not None:
+                rrs.append(rr)
+
+        if not rrs:
+            reply = request.reply()
+            reply.header.rcode = RCODE.SERVFAIL
+            return [reply.pack()]
+
+        def new_reply() -> DNSRecord:
+            r = request.reply()
+            r.header.aa = 1
+            return r
+
+        messages: list[bytes] = []
+        current = new_reply()
+
+        for rr in rrs:
+            current.add_answer(rr)
+            if len(current.pack()) > MAX_MSG_SIZE:
+                current.rr.pop()
+                if current.rr:
+                    messages.append(current.pack())
+                current = new_reply()
+                current.add_answer(rr)
+
+        messages.append(current.pack())
+        return messages
+
+    def _recv_exact(self, n: int) -> "bytes | None":
         buf = bytearray()
         while len(buf) < n:
             chunk = self.conn.recv(n - len(buf))
@@ -502,12 +689,16 @@ class TCPListener(threading.Thread):
         port: int,
         resolver: DNSResolver,
         timeout: float,
+        zone_cache: "ZoneCache | None" = None,
+        axfr_allow: "list | None" = None,
     ):
         super().__init__(daemon=True)
         self.host = host
         self.port = port
         self.resolver = resolver
         self.timeout = timeout
+        self.zone_cache = zone_cache
+        self.axfr_allow = axfr_allow or []
         self.sock: socket.socket | None = None
 
     def run(self):
@@ -520,7 +711,11 @@ class TCPListener(threading.Thread):
         while True:
             try:
                 conn, addr = self.sock.accept()
-                TCPConnection(conn, addr, self.resolver, self.timeout).start()
+                TCPConnection(
+                    conn, addr, self.resolver, self.timeout,
+                    zone_cache=self.zone_cache,
+                    axfr_allow=self.axfr_allow,
+                ).start()
             except OSError:
                 break
             except Exception:
@@ -584,8 +779,16 @@ class DNSServer:
             "UDP server on %s:%d (%d workers)", host, port, udp_workers,
         )
 
-        # TCP
-        self._tcp_listener = TCPListener(host, port, self.resolver, tcp_timeout)
+        # TCP (also handles AXFR/IXFR zone transfers)
+        axfr_allow = self.config.get("axfr", {}).get("allow", [])
+        if axfr_allow:
+            logger.info("Zone transfers enabled for %d allow-list entr%s",
+                        len(axfr_allow), "y" if len(axfr_allow) == 1 else "ies")
+        self._tcp_listener = TCPListener(
+            host, port, self.resolver, tcp_timeout,
+            zone_cache=self.zone_cache,
+            axfr_allow=axfr_allow,
+        )
         self._tcp_listener.start()
 
         # Background refresh
